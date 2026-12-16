@@ -10,6 +10,11 @@ on:
     # captures the close for sure; the file only ever improves, so two runs
     # a day are harmless.
     - cron: "7 10 * * 2-6"    # ~5-6am ET, Tue-Sat, the previous session
+    # 12-16: Yahoo still had only Monday's bar for 99% of tickers at BOTH the
+    # evening (04:42 UTC) and morning (09:36 UTC) runs; by 19:20 UTC it had
+    # Tuesday's. A mid-morning retry (the open session is excluded, so it fills
+    # the previous close) catches a late Yahoo without anyone rerunning by hand.
+    - cron: "17 15 * * 2-6"   # ~10-11am ET, Tue-Sat
   workflow_dispatch:
 
 permissions:
