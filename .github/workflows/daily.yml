@@ -7,8 +7,8 @@ on:
     # 10-20), and in that window Yahoo hands back the PRIOR day's bar for
     # ~99% of tickers: 10-20..11-07 failed at 0.7% fresh, while the same code
     # dispatched 11-09 15:53 ET priced 99.3%. A morning run before the open
-    # captures the close for sure; the file only ever improves, so two runs
-    # a day are harmless.
+    # captures the close for sure. Since 12-31 a late bar is filled from the
+    # closing quote, and a published close is never replaced by an older one.
     - cron: "7 10 * * 2-6"    # ~5-6am ET, Tue-Sat, the previous session
     # 12-16: Yahoo still had only Monday's bar for 99% of tickers at BOTH the
     # evening (04:42 UTC) and morning (09:36 UTC) runs; by 19:20 UTC it had

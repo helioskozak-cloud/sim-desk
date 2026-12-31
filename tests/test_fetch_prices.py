@@ -46,10 +46,11 @@ def rig(tmp_path, monkeypatch):
     monkeypatch.setattr(fp.requests, "get",
                         lambda *a, **k: type("R", (), {"json": lambda self: MAP})())
 
-    def go(fresh, previous=None):
+    def go(fresh, previous=None, quotes=None):
         if previous is not None:
             out.write_text(json.dumps(previous), encoding="utf-8")
         monkeypatch.setattr(fp, "fetch_closes", lambda tickers: fresh)
+        monkeypatch.setattr(fp, "_quotes", lambda batch: quotes or [])
         fp.main()
         return json.loads(out.read_text(encoding="utf-8"))
     return go
@@ -158,6 +159,58 @@ def test_a_failed_download_with_no_history_refuses_loudly(rig):
 
 
 # ── Coverage, which is what CI reads ────────────────────────────────────────
+
+def _published():
+    """What the 5pm run left behind: 12-30 closes for everything but HALT."""
+    return {"as_of": "2026-12-30", "prev_date": "2026-12-29",
+            "prices": {"AAA": 11.0, "BBB": 21.0, "SPY": 729.74, "HALT": 5.0},
+            "prev": {"AAA": 10.0, "BBB": 20.0, "SPY": 736.27, "HALT": 5.0},
+            "stale": {"HALT": "2026-12-04"}}
+
+
+def _late_bars():
+    """What Yahoo returned at 01:54 UTC: one ticker current, the rest a day old."""
+    return {"AAA": close("2026-12-30", 11.0, 10.0, "2026-12-29"),
+            "BBB": close("2026-12-29", 20.0, 19.0, "2026-12-28"),
+            "SPY": close("2026-12-29", 736.27, 738.58, "2026-12-28"),
+            "HALT": close("2026-12-04", 5.0, 5.0, "2026-12-03")}
+
+
+def test_a_late_run_never_replaces_a_newer_published_close(rig):
+    """12-30: SPY went from 729.74 (12-30) back to 736.27 (12-29)."""
+    out = rig(_late_bars(), _published())
+    assert out["as_of"] == "2026-12-30" and out["prev_date"] == "2026-12-29"
+    assert out["prices"]["SPY"] == 729.74 and out["prev"]["SPY"] == 736.27
+    assert out["stale"] == {"HALT": "2026-12-04"}
+    assert out["coverage"]["fresh"] == 3 and out["coverage"]["spy_fresh"]
+
+
+def test_no_newer_bar_anywhere_still_keeps_the_published_date(rig):
+    bars = _late_bars()
+    bars["AAA"] = close("2026-12-29", 10.0, 9.0, "2026-12-28")
+    out = rig(bars, _published())
+    assert out["as_of"] == "2026-12-30" and out["prev_date"] == "2026-12-29"
+    assert out["prices"]["AAA"] == 11.0
+
+
+def _quote(t, px, prev, when, state):
+    return {"symbol": t, "regularMarketPrice": px, "regularMarketPreviousClose": prev,
+            "regularMarketTime": int(pd.Timestamp(when, tz="UTC").timestamp()), "marketState": state}
+
+
+def test_a_closing_quote_fills_a_late_bar(rig):
+    q = [_quote("SPY", 729.61, 736.27, "2026-12-30 21:00", "POSTPOST"),
+         _quote("BBB", 21.0, 20.0, "2026-12-30 21:00", "POSTPOST")]
+    out = rig(_late_bars(), None, q)
+    assert out["prices"]["SPY"] == 729.61 and out["prev"]["SPY"] == 736.27
+    assert out["prev_date"] == "2026-12-29" and "SPY" not in out["stale"]
+
+
+def test_a_live_quote_is_never_published_as_a_close(rig):
+    q = [_quote("SPY", 700.0, 729.61, "2026-12-31 16:00", "REGULAR")]
+    out = rig(_late_bars(), None, q)
+    assert out["prices"]["SPY"] == 736.27
+
 
 def test_coverage_counts_only_genuinely_fresh_tickers(rig):
     fresh = {k: v for k, v in ALL_FRESH.items() if k != "BBB"}

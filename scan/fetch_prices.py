@@ -198,13 +198,84 @@ def fetch_closes(tickers: list[str]) -> dict[str, tuple[pd.Timestamp, float, flo
     return out
 
 
+QUOTE_URL = "https://query1.finance.yahoo.com/v7/finance/quote"
+
+
+def _quotes(batch: list[str]) -> list[dict]:
+    """One chunk of Yahoo quote rows, through yfinance's own session."""
+    j = yf.data.YfData().get_raw_json(QUOTE_URL, params={
+        "symbols": ",".join(batch),
+        "fields": "regularMarketPrice,regularMarketTime,"
+                  "regularMarketPreviousClose,marketState"})
+    return j["quoteResponse"]["result"]
+
+
+def fill_late_bars(fresh: dict, tickers: list[str]) -> dict:
+    """Use the closing quote where Yahoo's daily bar is a session behind.
+
+    Between about 00:00 and 05:00 UTC Yahoo's daily bars lose the session that
+    just closed for ~99% of tickers, while the quote still carries its official
+    close. GitHub routinely starts the evening run inside that window. A quote
+    is used only when the regular session is over and its own trade date is
+    newer than the bar we already have."""
+    out = dict(fresh)
+    seen = filled = 0
+    for i in range(0, len(tickers), CHUNK):
+        try:
+            rows = _quotes(tickers[i:i + CHUNK])
+        except Exception as exc:
+            print(f"  quotes {i // CHUNK + 1}: {type(exc).__name__} {exc}", flush=True)
+            continue
+        for q in rows:
+            t, px, ts = str(q.get("symbol", "")).upper(), q.get("regularMarketPrice"), q.get("regularMarketTime")
+            if t not in out or not px or not ts:
+                continue
+            seen += 1
+            if q.get("marketState") in (None, "REGULAR"):
+                continue
+            d = (pd.Timestamp(ts, unit="s", tz="UTC").tz_convert("America/New_York")
+                 .normalize().tz_localize(None))
+            bar_d, bar_last, _, _ = out[t]
+            if d > bar_d.normalize():
+                out[t] = (d, float(px), float(q.get("regularMarketPreviousClose") or bar_last), bar_d)
+                filled += 1
+    print(f"closing quotes: {seen} read, {filled} used in place of a late bar", flush=True)
+    return out
+
+
+def keep_newer(fresh: dict, prev_file: dict) -> dict:
+    """Never replace a published close with an older one.
+
+    On 12-24, 12-29 and 12-30 the 5pm run published that day's closes and the
+    late run then overwrote them with the previous day's, because a fetched bar
+    was taken as an improvement whatever its date. A ticker whose published
+    close is newer than what just arrived keeps what it has."""
+    out = dict(fresh)
+    prices, prevs = prev_file.get("prices", {}), prev_file.get("prev", {})
+    stale, as_of, prev_date = (prev_file.get("stale", {}), prev_file.get("as_of"),
+                               prev_file.get("prev_date"))
+    kept = 0
+    for t, (d, *_rest) in fresh.items():
+        if t not in prices or not as_of:
+            continue
+        old_d = pd.to_datetime(stale.get(t, as_of), errors="coerce")
+        if pd.isna(old_d) or old_d <= d.normalize():
+            continue
+        prior_d = pd.Timestamp(prev_date) if prev_date and t not in stale else old_d
+        out[t] = (old_d, prices[t], prevs.get(t, prices[t]), prior_d)
+        kept += 1
+    if kept:
+        print(f"kept {kept} published closes newer than what Yahoo returned", flush=True)
+    return out
+
+
 def main() -> None:
     themes = requests.get(SECTOR_MAP_URL, timeout=30).json()
     tickers = sorted({str(t).upper() for t in themes} | {"SPY"})
     print(f"universe: {len(tickers)} tickers", flush=True)
 
     prev_file = load_previous()
-    fresh = fetch_closes(tickers)
+    fresh = keep_newer(fill_late_bars(fetch_closes(tickers), tickers), prev_file)
     print(f"fresh closes: {len(fresh)}/{len(tickers)}", flush=True)
 
     # The run's date is the newest close anyone reported. A ticker whose own
